@@ -69,7 +69,7 @@ export function wouldCreateCycle(
 
 /**
  * Runs forward and backward CPM pass across the provided activities & dependencies.
- * Supports FS, SS, FF, and SF relationships with lag days.
+ * Supports FS, SS, FF, and SF relationships with decimal lag days.
  */
 export function calculateCpm(
   activities: Activity[],
@@ -160,7 +160,7 @@ export function calculateCpm(
     for (const dep of predsBySucc.get(id) || []) {
       const pES = ES.get(dep.predecessorId)!;
       const pEF = EF.get(dep.predecessorId)!;
-      const lag = dep.lagDays || 0;
+      const lag = Number(dep.lagDays) || 0;
       let requiredES = earliestStart;
       if (dep.type === 'FS') {
         requiredES = pEF + lag;
@@ -195,7 +195,7 @@ export function calculateCpm(
     for (const dep of succsByPred.get(id) || []) {
       const sLS = LS.get(dep.successorId)!;
       const sLF = LF.get(dep.successorId)!;
-      const lag = dep.lagDays || 0;
+      const lag = Number(dep.lagDays) || 0;
       let requiredLF = latestFinish;
       if (dep.type === 'FS') {
         requiredLF = sLS - lag;
@@ -218,13 +218,35 @@ export function calculateCpm(
     const ls = LS.get(a.id) ?? es;
     const lf = LF.get(a.id) ?? ef;
     const totalFloat = ls - es;
+
+    // Free float calculation
+    const succs = succsByPred.get(a.id) || [];
+    let freeFloat = totalFloat;
+    if (succs.length > 0) {
+      let minFF = Infinity;
+      const myEF = EF.get(a.id)!;
+      const myES = ES.get(a.id)!;
+      for (const dep of succs) {
+        const sES = ES.get(dep.successorId)!;
+        const lag = Number(dep.lagDays) || 0;
+        let ffVal = totalFloat;
+        if (dep.type === 'FS') {
+          ffVal = sES - (myEF + lag);
+        } else if (dep.type === 'SS') {
+          ffVal = sES - (myES + lag);
+        }
+        if (ffVal < minFF) minFF = ffVal;
+      }
+      if (minFF !== Infinity) freeFloat = Math.max(0, minFF);
+    }
+
     const isCritical = totalFloat <= 0 && !cyclicIds.has(a.id);
 
     // Delay detection: plannedFinish < today and physical progress < 100%
     const isDelayed = a.actualProgress < 100 && diffDays(referenceDateIso, a.plannedFinish) < 0;
     const delayDays = isDelayed ? Math.abs(diffDays(referenceDateIso, a.plannedFinish)) : 0;
 
-    // Schedule variance vs active baseline (positive = behind baseline, negative = ahead)
+    // Schedule variance vs active baseline
     let scheduleVarianceDays = 0;
     const base = baselineMap.get(a.id);
     if (base) {
@@ -238,6 +260,7 @@ export function calculateCpm(
       lateStart: ls,
       lateFinish: lf,
       totalFloat,
+      freeFloat,
       isCritical,
       isDelayed,
       delayDays,
@@ -247,4 +270,115 @@ export function calculateCpm(
   }
 
   return result;
+}
+
+/**
+ * Automatically recalculates and cascades activity dates forward based on dependencies and lag days.
+ */
+export function autoScheduleBuildingActivities(
+  activities: Activity[],
+  dependencies: ActivityDependency[]
+): Activity[] {
+  const activeList = activities.filter((a) => !a.archived);
+  if (activeList.length === 0) return activities;
+
+  const actMap = new Map<string, Activity>();
+  for (const a of activeList) actMap.set(a.id, { ...a });
+
+  const predsBySucc = new Map<string, ActivityDependency[]>();
+  const succsByPred = new Map<string, ActivityDependency[]>();
+  const inDegree = new Map<string, number>();
+
+  for (const a of activeList) {
+    predsBySucc.set(a.id, []);
+    succsByPred.set(a.id, []);
+    inDegree.set(a.id, 0);
+  }
+
+  for (const dep of dependencies) {
+    if (actMap.has(dep.predecessorId) && actMap.has(dep.successorId)) {
+      predsBySucc.get(dep.successorId)!.push(dep);
+      succsByPred.get(dep.predecessorId)!.push(dep);
+      inDegree.set(dep.successorId, (inDegree.get(dep.successorId) || 0) + 1);
+    }
+  }
+
+  // Kahn's topological sort
+  const queue: string[] = [];
+  for (const [id, deg] of inDegree.entries()) {
+    if (deg === 0) queue.push(id);
+  }
+
+  const computedDates = new Map<string, { start: string; finish: string }>();
+  for (const a of activeList) {
+    computedDates.set(a.id, { start: a.plannedStart, finish: a.plannedFinish });
+  }
+
+  const visited = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+
+    const act = actMap.get(id)!;
+    const preds = predsBySucc.get(id) || [];
+
+    if (preds.length > 0) {
+      let maxStartMs = parseIsoDate(act.plannedStart).getTime();
+      for (const dep of preds) {
+        const pDates = computedDates.get(dep.predecessorId);
+        if (!pDates) continue;
+        const pStart = parseIsoDate(pDates.start);
+        const pFinish = parseIsoDate(pDates.finish);
+        const lag = Number(dep.lagDays) || 0;
+        const dur = act.type === 'milestone' ? 0 : act.durationDays || 1;
+
+        let reqStart = new Date(pStart);
+        if (dep.type === 'FS') {
+          reqStart = new Date(pFinish);
+          reqStart.setDate(reqStart.getDate() + 1 + lag);
+        } else if (dep.type === 'SS') {
+          reqStart = new Date(pStart);
+          reqStart.setDate(reqStart.getDate() + lag);
+        } else if (dep.type === 'FF') {
+          const reqFinish = new Date(pFinish);
+          reqFinish.setDate(reqFinish.getDate() + lag);
+          reqStart = new Date(reqFinish);
+          reqStart.setDate(reqStart.getDate() - dur + 1);
+        } else if (dep.type === 'SF') {
+          const reqFinish = new Date(pStart);
+          reqFinish.setDate(reqFinish.getDate() + lag);
+          reqStart = new Date(reqFinish);
+          reqStart.setDate(reqStart.getDate() - dur + 1);
+        }
+
+        if (reqStart.getTime() > maxStartMs) {
+          maxStartMs = reqStart.getTime();
+        }
+      }
+
+      const newStartIso = formatIsoDate(new Date(maxStartMs));
+      const dur = act.type === 'milestone' ? 0 : Math.max(1, act.durationDays || 1);
+      const newFinishIso = act.type === 'milestone' ? newStartIso : addDaysIso(newStartIso, dur - 1);
+      computedDates.set(id, { start: newStartIso, finish: newFinishIso });
+    }
+
+    for (const dep of succsByPred.get(id) || []) {
+      const nextDeg = (inDegree.get(dep.successorId) || 1) - 1;
+      inDegree.set(dep.successorId, nextDeg);
+      if (nextDeg === 0) queue.push(dep.successorId);
+    }
+  }
+
+  return activities.map((a) => {
+    const d = computedDates.get(a.id);
+    if (!d) return a;
+    return {
+      ...a,
+      plannedStart: d.start,
+      plannedFinish: d.finish,
+      durationDays: computeDurationDays(d.start, d.finish, a.type === 'milestone'),
+      updatedAt: new Date().toISOString(),
+    };
+  });
 }

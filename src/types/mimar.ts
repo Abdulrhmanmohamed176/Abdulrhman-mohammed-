@@ -335,6 +335,7 @@ export interface CpmMetrics {
   lateStart: number;
   lateFinish: number;
   totalFloat: number;
+  freeFloat: number;
   isCritical: boolean;
   isDelayed: boolean;
   delayDays: number;

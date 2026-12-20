@@ -11,6 +11,7 @@ import {
   Link2,
   Trash2,
   Building2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useMimar } from '../../context/MimarContext';
 import {
@@ -22,7 +23,7 @@ import {
   WbsNode,
 } from '../../types/mimar';
 import { todayIso, uid } from '../../data/defaults';
-import { addDaysIso, computeDurationDays, wouldCreateCycle } from '../../engine/cpm';
+import { addDaysIso, autoScheduleBuildingActivities, computeDurationDays, wouldCreateCycle } from '../../engine/cpm';
 import { formatCurrency, getActivityPhysicalProgress } from '../../engine/calculations';
 import { exportActivitiesExcel } from '../../engine/excelExport';
 import {
@@ -110,7 +111,6 @@ export function WbsActivitiesModule() {
     [db.wbsNodes, selectedBuildingId]
   );
 
-  // Build hierarchical tree order
   const orderedWbs = useMemo(() => {
     const res: { node: WbsNode; depth: number }[] = [];
     const visit = (parentId: string | null, depth: number) => {
@@ -121,7 +121,6 @@ export function WbsActivitiesModule() {
       }
     };
     visit(null, 0);
-    // Include any orphan nodes safely
     const included = new Set(res.map((r) => r.node.id));
     for (const n of wbsNodes) {
       if (!included.has(n.id)) res.push({ node: n, depth: 0 });
@@ -375,10 +374,10 @@ export function WbsActivitiesModule() {
       return;
     }
     const exists = db.dependencies.some(
-      (d) => d.predecessorId === newDep.predecessorId && d.successorId === depModalAct.id
+      (d) => d.predecessorId === newDep.predecessorId && d.successorId === depModalAct.id && d.type === newDep.type
     );
     if (exists) {
-      notify('هذا الارتباط موجود مسبقاً.', 'warning');
+      notify('هذا الارتباط من نفس النوع موجود مسبقاً.', 'warning');
       return;
     }
     if (wouldCreateCycle(db.dependencies, newDep.predecessorId, depModalAct.id)) {
@@ -390,11 +389,20 @@ export function WbsActivitiesModule() {
       predecessorId: newDep.predecessorId,
       successorId: depModalAct.id,
       type: newDep.type,
-      lagDays: Number(newDep.lagDays) || 0,
+      lagDays: parseFloat(newDep.lagDays) || 0,
     };
     updateDb((prev) => ({ ...prev, dependencies: [...prev.dependencies, dep] }));
     setNewDep({ predecessorId: '', type: 'FS', lagDays: '0' });
     notify('تمت إضافة العلاقة المنطقية بنجاح.', 'success');
+  };
+
+  const handleAutoSchedule = () => {
+    const updated = autoScheduleBuildingActivities(db.activities, db.dependencies);
+    updateDb((prev) => ({
+      ...prev,
+      activities: updated,
+    }));
+    notify('تم تشغيل محرك الجدولة التلقائية وتحديث التواريخ بنجاح.', 'success');
   };
 
   if (activeBuildings.length === 0) {
@@ -420,9 +428,13 @@ export function WbsActivitiesModule() {
     <div className="space-y-5">
       <PageHeader
         title="الأنشطة وهيكل تجزئة العمل (WBS)"
-        description="أنشئ هيكل WBS متعدد المستويات بحرية كاملة بدون قوالب مفروضة، وأضف الأنشطة والمعالم الفاصلة مع الكميات والأسعار الاختيارية."
+        description="أنشئ هيكل WBS متعدد المستويات بحرية كاملة بدون قوالب مفروضة، وإدارة العلاقات المنطقية (FS, SS, FF, SF) مع الفترات الزمنية (Lag/Lead)."
         actions={
           <>
+            <SecondaryButton onClick={handleAutoSchedule} title="إعادة جدولة وترتيب تواريخ الأنشطة تلقائياً حسب العلاقات">
+              <SlidersHorizontal className="w-4 h-4 text-[#1557b0]" />
+              جدولة تلقائية (Auto-Schedule)
+            </SecondaryButton>
             <SecondaryButton onClick={() => exportActivitiesExcel(db, filteredActivities)}>
               <Download className="w-4 h-4" />
               تصدير Excel
@@ -1036,84 +1048,193 @@ export function WbsActivitiesModule() {
         </form>
       </Modal>
 
-      {/* Dependencies Modal */}
+      {/* Primavera P6 Style Relationships & Dependencies Modal */}
       <Modal
         open={Boolean(depModalAct)}
         onClose={() => setDepModalAct(null)}
-        title={`العلاقات المنطقية (Dependencies) — ${depModalAct?.name || ''}`}
-        size="lg"
+        title={`إدارة العلاقات والترابط (Primavera P6 Style) — ${depModalAct?.name || ''}`}
+        size="xl"
         footer={<SecondaryButton onClick={() => setDepModalAct(null)}>إغلاق</SecondaryButton>}
       >
         {depModalAct && (
-          <div className="space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end p-3.5 bg-slate-50 border border-slate-200 rounded-md">
-              <div className="sm:col-span-2">
-                <FormField label="النشاط السابق (Predecessor)">
-                  <select
-                    className={inputClass}
-                    value={newDep.predecessorId}
-                    onChange={(e) => setNewDep({ ...newDep, predecessorId: e.target.value })}
-                  >
-                    <option value="">اختر نشاطاً سابقاً...</option>
-                    {allBuildingActivities
-                      .filter((x) => x.id !== depModalAct.id)
-                      .map((x) => (
-                        <option key={x.id} value={x.id}>
-                          {x.activityCode} — {x.name}
-                        </option>
-                      ))}
-                  </select>
-                </FormField>
+          <div className="space-y-6">
+            {/* Add Relationship Form */}
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
+              <div className="text-xs font-bold text-slate-900">إضافة ارتباط جديد</div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-5">
+                  <FormField label="النشاط السابق (Predecessor)">
+                    <select
+                      className={inputClass}
+                      value={newDep.predecessorId}
+                      onChange={(e) => setNewDep({ ...newDep, predecessorId: e.target.value })}
+                    >
+                      <option value="">اختر نشاطاً سابقاً...</option>
+                      {allBuildingActivities
+                        .filter((x) => x.id !== depModalAct.id)
+                        .map((x) => (
+                          <option key={x.id} value={x.id}>
+                            {x.activityCode} — {x.name}
+                          </option>
+                        ))}
+                    </select>
+                  </FormField>
+                </div>
+                <div className="sm:col-span-3">
+                  <FormField label="نوع العلاقة">
+                    <select
+                      className={inputClass}
+                      value={newDep.type}
+                      onChange={(e) => setNewDep({ ...newDep, type: e.target.value as DependencyType })}
+                    >
+                      <option value="FS">FS — Finish to Start</option>
+                      <option value="SS">SS — Start to Start</option>
+                      <option value="FF">FF — Finish to Finish</option>
+                      <option value="SF">SF — Start to Finish</option>
+                    </select>
+                  </FormField>
+                </div>
+                <div className="sm:col-span-2">
+                  <FormField label="فترة التأخير (Lag/Lead)" hint="تقبل كسور (مثال: 1.5 أو -2)">
+                    <input
+                      type="number"
+                      step="any"
+                      className={`${inputClass} font-mono`}
+                      value={newDep.lagDays}
+                      onChange={(e) => setNewDep({ ...newDep, lagDays: e.target.value })}
+                      placeholder="0"
+                    />
+                  </FormField>
+                </div>
+                <div className="sm:col-span-2">
+                  <PrimaryButton onClick={handleAddDependency} className="w-full">
+                    <Plus className="w-4 h-4" />
+                    ربط
+                  </PrimaryButton>
+                </div>
               </div>
-              <FormField label="نوع العلاقة">
-                <select
-                  className={inputClass}
-                  value={newDep.type}
-                  onChange={(e) => setNewDep({ ...newDep, type: e.target.value as DependencyType })}
-                >
-                  <option value="FS">نهاية إلى بداية (FS)</option>
-                  <option value="SS">بداية إلى بداية (SS)</option>
-                  <option value="FF">نهاية إلى نهاية (FF)</option>
-                  <option value="SF">بداية إلى نهاية (SF)</option>
-                </select>
-              </FormField>
-              <PrimaryButton onClick={handleAddDependency}>إضافة ارتباط</PrimaryButton>
             </div>
 
+            {/* Predecessors Table (P6 Format) */}
             <div className="space-y-2">
-              <div className="text-xs font-bold text-slate-700">الأنشطة السابقة المرتبطة بهذا النشاط</div>
+              <div className="text-xs font-bold text-slate-800">
+                الأنشطة السابقة (Predecessors) والعلاقات المؤثرة
+              </div>
               {db.dependencies.filter((d) => d.successorId === depModalAct.id).length === 0 ? (
-                <p className="text-xs text-slate-500 py-3">لا توجد علاقات مرتبطة بعد.</p>
+                <p className="text-xs text-slate-500 py-3 text-center border border-dashed border-slate-200 rounded">
+                  لا توجد أنشطة سابقة مرتبطة بهذا النشاط حالياً.
+                </p>
               ) : (
-                <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
-                  {db.dependencies
-                    .filter((d) => d.successorId === depModalAct.id)
-                    .map((d) => {
-                      const pred = db.activities.find((a) => a.id === d.predecessorId);
-                      return (
-                        <div key={d.id} className="px-3.5 py-2.5 flex items-center justify-between text-sm">
-                          <div>
-                            <span className="font-mono text-xs text-[#1557b0] ml-2">{d.type}</span>
-                            <span className="font-medium">{pred?.name || 'نشاط'}</span>
-                            {d.lagDays !== 0 && (
-                              <span className="text-xs text-slate-500 mr-2">(فاصل {d.lagDays} يوم)</span>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateDb((prev) => ({
-                                ...prev,
-                                dependencies: prev.dependencies.filter((x) => x.id !== d.id),
-                              }))
-                            }
-                            className="p-1 text-slate-400 hover:text-red-700 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      );
-                    })}
+                <div className="overflow-x-auto border border-slate-200 rounded-md">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-100 text-slate-700">
+                      <tr>
+                        <th className="p-2.5 text-right font-semibold">النشاط السابق (Predecessor)</th>
+                        <th className="p-2.5 text-center font-semibold w-28">النوع (Type)</th>
+                        <th className="p-2.5 text-center font-semibold">النشاط اللاحق (Successor)</th>
+                        <th className="p-2.5 text-center font-semibold w-28">الفترة (Lag)</th>
+                        <th className="p-2.5 text-center font-semibold w-16">حذف</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {db.dependencies
+                        .filter((d) => d.successorId === depModalAct.id)
+                        .map((d) => {
+                          const pred = db.activities.find((a) => a.id === d.predecessorId);
+                          return (
+                            <tr key={d.id} className="hover:bg-slate-50">
+                              <td className="p-2.5 font-semibold text-slate-900">
+                                {pred ? `${pred.activityCode} — ${pred.name}` : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono font-bold text-[#1557b0]">
+                                {d.type}
+                              </td>
+                              <td className="p-2.5 text-center text-slate-700">{depModalAct.name}</td>
+                              <td className="p-2.5 text-center font-mono tabular-nums">
+                                {d.lagDays > 0 ? `+${d.lagDays} يوم` : `${d.lagDays} يوم`}
+                              </td>
+                              <td className="p-2.5 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateDb((prev) => ({
+                                      ...prev,
+                                      dependencies: prev.dependencies.filter((x) => x.id !== d.id),
+                                    }))
+                                  }
+                                  className="p-1 text-slate-400 hover:text-red-700 cursor-pointer"
+                                  title="حذف العلاقة"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Successors Table */}
+            <div className="space-y-2 pt-2">
+              <div className="text-xs font-bold text-slate-800">
+                الأنشطة اللاحقة (Successors) المعتمدة على هذا النشاط
+              </div>
+              {db.dependencies.filter((d) => d.predecessorId === depModalAct.id).length === 0 ? (
+                <p className="text-xs text-slate-500 py-3 text-center border border-dashed border-slate-200 rounded">
+                  لا توجد أنشطة لاحقة معتمدة على هذا النشاط حالياً.
+                </p>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-md">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-100 text-slate-700">
+                      <tr>
+                        <th className="p-2.5 text-right font-semibold">النشاط السابق (Predecessor)</th>
+                        <th className="p-2.5 text-center font-semibold w-28">النوع (Type)</th>
+                        <th className="p-2.5 text-center font-semibold">النشاط اللاحق (Successor)</th>
+                        <th className="p-2.5 text-center font-semibold w-28">الفترة (Lag)</th>
+                        <th className="p-2.5 text-center font-semibold w-16">حذف</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {db.dependencies
+                        .filter((d) => d.predecessorId === depModalAct.id)
+                        .map((d) => {
+                          const succ = db.activities.find((a) => a.id === d.successorId);
+                          return (
+                            <tr key={d.id} className="hover:bg-slate-50">
+                              <td className="p-2.5 font-semibold text-slate-900">{depModalAct.name}</td>
+                              <td className="p-2.5 text-center font-mono font-bold text-[#1557b0]">
+                                {d.type}
+                              </td>
+                              <td className="p-2.5 text-center text-slate-700">
+                                {succ ? `${succ.activityCode} — ${succ.name}` : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums">
+                                {d.lagDays > 0 ? `+${d.lagDays} يوم` : `${d.lagDays} يوم`}
+                              </td>
+                              <td className="p-2.5 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateDb((prev) => ({
+                                      ...prev,
+                                      dependencies: prev.dependencies.filter((x) => x.id !== d.id),
+                                    }))
+                                  }
+                                  className="p-1 text-slate-400 hover:text-red-700 cursor-pointer"
+                                  title="حذف العلاقة"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
